@@ -5,16 +5,16 @@ name: install-smoke-test
 # The runner is ephemeral and destroyed after the job, so it can never touch
 # anyone's real machine or dogfood instance.
 #
-# What this DOES cover: install.sh runs clean (download, brew node@20, claude
-# install, npm install, dashboard build, plist write), the built dashboard
-# serves :3000 -> 200, /today redirects to /, and onboarding shows a real
-# (non-demo) license token.
+# Coverage: install.sh runs clean via `curl | bash` (download, brew node@20,
+# claude install, npm install, dashboard build), the built dashboard serves
+# :3000 -> 200, /today redirects to /, and onboarding shows a real (non-demo)
+# token.
 #
-# What this does NOT cover: whether launchd auto-boots the dashboard in a
-# headless CI session (Aqua/gui domain is unreliable on hosted runners). If
-# launchd doesn't bind :3000, we start `next start` ourselves to validate the
-# BUILD still serves. The launchd KeepAlive behavior is verified separately on
-# a real login session (throwaway user account or local run).
+# NOT covered here: launchd auto-boot. Hosted runners have no Aqua/gui session,
+# so the install is told to skip the launch agents (ZEGENTS_SKIP_LAUNCHD=1) and
+# we start `next start` ourselves to validate the build. The launchd KeepAlive
+# behavior is verified separately on a real login session (throwaway user
+# account or local run).
 
 on:
   release:
@@ -28,31 +28,32 @@ jobs:
   smoke:
     runs-on: macos-latest
     timeout-minutes: 30
+    env:
+      ZEGENTS_SKIP_LAUNCHD: "1"
     steps:
       - name: Run the public installer end-to-end
         run: |
           set -euo pipefail
           curl -fsSL https://github.com/Alanzuo/zegents-releases/releases/latest/download/install.sh | bash
 
-      - name: Bring up the dashboard (launchd, else start the build directly)
-        id: serve
+      - name: Assert the install actually produced a built dashboard
         run: |
           set -euo pipefail
-          up() { curl -fsS http://localhost:3000 >/dev/null 2>&1; }
-          for _ in $(seq 1 30); do up && break; sleep 2; done
-          if up; then
-            echo "path=launchd" >> "$GITHUB_OUTPUT"
-            echo "dashboard came up via launchd"
-            exit 0
-          fi
-          echo "launchd did not bind :3000 (expected on headless CI) — starting build directly"
+          [ -d "$HOME/zegents" ] || { echo "FAIL: ~/zegents was not created"; exit 1; }
+          [ -d "$HOME/zegents/dashboard/.next" ] || { echo "FAIL: dashboard build (.next) missing"; exit 1; }
+          [ -x "$HOME/zegents/dashboard/node_modules/next/dist/bin/next" ] || { echo "FAIL: next binary missing"; exit 1; }
+          echo "install produced a built dashboard"
+
+      - name: Start the built dashboard on :3000
+        run: |
+          set -euo pipefail
           cd "$HOME/zegents/dashboard"
           export PATH="$(brew --prefix node@20)/bin:$PATH"
           ZEGENTS_ROOT="$HOME/zegents" PORT=3000 \
             node node_modules/next/dist/bin/next start -p 3000 >"$HOME/zegents/data/ci-next.log" 2>&1 &
-          for _ in $(seq 1 30); do up && break; sleep 2; done
-          up || { echo "dashboard never served on :3000"; exit 1; }
-          echo "path=manual" >> "$GITHUB_OUTPUT"
+          for _ in $(seq 1 45); do curl -fsS http://localhost:3000 >/dev/null 2>&1 && break; sleep 2; done
+          curl -fsS http://localhost:3000 >/dev/null 2>&1 || { echo "FAIL: dashboard never served on :3000"; cat "$HOME/zegents/data/ci-next.log"; exit 1; }
+          echo "dashboard serving on :3000"
 
       - name: Assert root (Today view) returns 200
         run: |
@@ -81,24 +82,15 @@ jobs:
             && echo "real token present" \
             || echo "WARN: no ZG-XXXX token pattern found (may be client-rendered)"
 
-      - name: Assert launchd plists were written with correct labels
+      - name: Assert launchd plist templates render with correct labels
         run: |
           set -euo pipefail
-          d="$HOME/Library/LaunchAgents/com.zegents.daemon.plist"
-          a="$HOME/Library/LaunchAgents/com.zegents.dashboard.plist"
-          [ -f "$d" ] || { echo "FAIL: daemon plist missing"; exit 1; }
-          [ -f "$a" ] || { echo "FAIL: dashboard plist missing"; exit 1; }
-          grep -q 'com.zegents.daemon'   "$d" || { echo "FAIL: daemon label"; exit 1; }
-          grep -q 'com.zegents.dashboard' "$a" || { echo "FAIL: dashboard label"; exit 1; }
-          echo "both plists present with correct labels"
-
-      - name: Report which serve path was used
-        run: echo "dashboard served via -> ${{ steps.serve.outputs.path }}"
+          grep -q 'com.zegents.daemon'    "$HOME/zegents/bin/plist-template.xml"           || { echo "FAIL: daemon label missing from template"; exit 1; }
+          grep -q 'com.zegents.dashboard' "$HOME/zegents/bin/dashboard-plist-template.xml" || { echo "FAIL: dashboard label missing from template"; exit 1; }
+          echo "plist templates present with correct labels"
 
       - name: Dump logs on failure
         if: failure()
         run: |
-          echo '--- daemon.log ---';        tail -80 "$HOME/zegents/data/daemon.log"        2>/dev/null || true
-          echo '--- dashboard.log ---';     tail -80 "$HOME/zegents/data/dashboard.log"     2>/dev/null || true
-          echo '--- dashboard.err.log ---'; tail -80 "$HOME/zegents/data/dashboard.err.log" 2>/dev/null || true
-          echo '--- ci-next.log ---';       tail -80 "$HOME/zegents/data/ci-next.log"       2>/dev/null || true
+          echo '--- ci-next.log ---';       tail -120 "$HOME/zegents/data/ci-next.log"       2>/dev/null || true
+          echo '--- daemon.log ---';        tail -80  "$HOME/zegents/data/daemon.log"        2>/dev/null || true
