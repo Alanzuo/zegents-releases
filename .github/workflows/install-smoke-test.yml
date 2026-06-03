@@ -1,93 +1,104 @@
- name: install-smoke-test                                         
-                                                                                                                         
-  # End-to-end smoke test of the PUBLIC installer, on a throwaway macOS runner.          
-  # Runs the exact command a buyer runs, then asserts the dashboard serves.                                              
-  # The runner is ephemeral and destroyed after the job, so it can never touch
-  # anyone's real machine or dogfood instance.                                                                           
-                                                                                         
-  on:                                       
-    release:                                                       
-      types: [published]                                                                                                 
-    workflow_dispatch:                                          
-                                                                                                                         
-  permissions:                                                                                                           
-    contents: read                                              
-                                                                                                                         
-  jobs:                                                                                                                  
-    smoke:                                          
-      runs-on: macos-latest                                                                                              
-      timeout-minutes: 30                                                                
-      steps:                                                                                                             
-        - name: Run the public installer end-to-end                                                                      
-          run: |                       
-            set -euo pipefail                                                                                            
-            curl -fsSL https://github.com/Alanzuo/zegents-releases/releases/latest/download/install.sh | bash
-                                                                
-        - name: Bring up the dashboard (launchd, else start the build directly)
-          id: serve                      
-          run: |                                    
-            set -euo pipefail                                      
-            up() { curl -fsS http://localhost:3000 >/dev/null 2>&1; }
-            for _ in $(seq 1 30); do up && break; sleep 2; done    
-            if up; then                                                                                                  
-              echo "path=launchd" >> "$GITHUB_OUTPUT"           
-              echo "dashboard came up via launchd"                                                                       
-              exit 0                                                                     
-            fi                                      
-            echo "launchd did not bind :3000 (expected on headless CI) — starting build directly"
-            cd "$HOME/zegents/dashboard"                                                                                 
-            export PATH="$(brew --prefix node@20)/bin:$PATH"
-            ZEGENTS_ROOT="$HOME/zegents" PORT=3000 \                                                                     
-              node node_modules/next/dist/bin/next start -p 3000 >"$HOME/zegents/data/ci-next.log" 2>&1 &
-            for _ in $(seq 1 30); do up && break; sleep 2; done                                                          
-            up || { echo "dashboard never served on :3000"; exit 1; }                    
-            echo "path=manual" >> "$GITHUB_OUTPUT"                                                                       
-                                                      
-        - name: Assert root (Today view) returns 200                                                                     
-          run: |                                                                                                         
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/)
-            echo "root status: $code"                                                                                    
-            [ "$code" = "200" ] || { echo "FAIL: root not 200"; exit 1; }                
-                                                                                                                         
-        - name: Assert /today redirects to / and resolves 200
-          run: |                                                                                                         
-            loc=$(curl -s -o /dev/null -w '%{redirect_url}' http://localhost:3000/today) 
-            echo "/today redirects to: $loc"                                                                             
-            case "$loc" in                                                                                               
-              http://localhost:3000/|http://localhost:3000) ;;                                                           
-              *) echo "FAIL: /today did not redirect to root"; exit 1 ;;                                                 
-            esac                                                                         
-            final=$(curl -sL -o /dev/null -w '%{http_code}' http://localhost:3000/today)                                 
-            [ "$final" = "200" ] || { echo "FAIL: /today final status $final"; exit 1; } 
-                                                                                                                         
-        - name: Assert onboarding shows a real (non-demo) token
-          run: |                                                                                                         
-            html=$(curl -s http://localhost:3000/onboarding)                             
-            if echo "$html" | grep -q 'ZG-DEMO'; then                                                                    
-              echo "FAIL: demo placeholder token leaked into onboarding"; exit 1
-            fi                                                                                                           
-            echo "$html" | grep -qE 'ZG-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}' \           
-              && echo "real token present" \                                                                             
-              || echo "WARN: no ZG-XXXX token pattern found (may be client-rendered)"                                    
-                                            
-        - name: Assert launchd plists were written with correct labels                                                   
-          run: |                                                                                                         
-            set -euo pipefail               
-            d="$HOME/Library/LaunchAgents/com.zegents.daemon.plist"                                                      
-            a="$HOME/Library/LaunchAgents/com.zegents.dashboard.plist"                                                   
-            [ -f "$d" ] || { echo "FAIL: daemon plist missing"; exit 1; }
-            [ -f "$a" ] || { echo "FAIL: dashboard plist missing"; exit 1; }                                             
-            grep -q 'com.zegents.daemon'   "$d" || { echo "FAIL: daemon label"; exit 1; }                                
-            grep -q 'com.zegents.dashboard' "$a" || { echo "FAIL: dashboard label"; exit 1; }
-            echo "both plists present with correct labels"                                                               
-                                                                                                                         
-        - name: Report which serve path was used                
-          run: echo "dashboard served via -> ${{ steps.serve.outputs.path }}"                                            
-                                                                                         
-        - name: Dump logs on failure                                                                                     
-          if: failure()                                                                  
-          run: |                                                                                                         
-            echo '--- daemon.log ---';        tail -80 "$HOME/zegents/data/daemon.log"        2>/dev/null || true
-            echo '--- dashboard.log ---';     tail -80 "$HOME/zegents/data/dashboard.log"     2>/dev/null || true        
-            echo '--- dashboard.err.log ---'; tail -80 "$HOME/zegents/data/dashboard.err.log" 2>/dev/null || true        
-            echo '--- ci-next.log ---';       tail -80 "$HOME/zegents/data/ci-next.log"       2>/dev/null || true   
+name: install-smoke-test
+
+# End-to-end smoke test of the PUBLIC installer, on a throwaway macOS runner.
+# Runs the exact command a buyer runs, then asserts the dashboard serves.
+# The runner is ephemeral and destroyed after the job, so it can never touch
+# anyone's real machine or dogfood instance.
+#
+# What this DOES cover: install.sh runs clean (download, brew node@20, claude
+# install, npm install, dashboard build, plist write), the built dashboard
+# serves :3000 -> 200, /today redirects to /, and onboarding shows a real
+# (non-demo) license token.
+#
+# What this does NOT cover: whether launchd auto-boots the dashboard in a
+# headless CI session (Aqua/gui domain is unreliable on hosted runners). If
+# launchd doesn't bind :3000, we start `next start` ourselves to validate the
+# BUILD still serves. The launchd KeepAlive behavior is verified separately on
+# a real login session (throwaway user account or local run).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Run the public installer end-to-end
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/Alanzuo/zegents-releases/releases/latest/download/install.sh | bash
+
+      - name: Bring up the dashboard (launchd, else start the build directly)
+        id: serve
+        run: |
+          set -euo pipefail
+          up() { curl -fsS http://localhost:3000 >/dev/null 2>&1; }
+          for _ in $(seq 1 30); do up && break; sleep 2; done
+          if up; then
+            echo "path=launchd" >> "$GITHUB_OUTPUT"
+            echo "dashboard came up via launchd"
+            exit 0
+          fi
+          echo "launchd did not bind :3000 (expected on headless CI) — starting build directly"
+          cd "$HOME/zegents/dashboard"
+          export PATH="$(brew --prefix node@20)/bin:$PATH"
+          ZEGENTS_ROOT="$HOME/zegents" PORT=3000 \
+            node node_modules/next/dist/bin/next start -p 3000 >"$HOME/zegents/data/ci-next.log" 2>&1 &
+          for _ in $(seq 1 30); do up && break; sleep 2; done
+          up || { echo "dashboard never served on :3000"; exit 1; }
+          echo "path=manual" >> "$GITHUB_OUTPUT"
+
+      - name: Assert root (Today view) returns 200
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/)
+          echo "root status: $code"
+          [ "$code" = "200" ] || { echo "FAIL: root not 200"; exit 1; }
+
+      - name: Assert /today redirects to / and resolves 200
+        run: |
+          loc=$(curl -s -o /dev/null -w '%{redirect_url}' http://localhost:3000/today)
+          echo "/today redirects to: $loc"
+          case "$loc" in
+            http://localhost:3000/|http://localhost:3000) ;;
+            *) echo "FAIL: /today did not redirect to root"; exit 1 ;;
+          esac
+          final=$(curl -sL -o /dev/null -w '%{http_code}' http://localhost:3000/today)
+          [ "$final" = "200" ] || { echo "FAIL: /today final status $final"; exit 1; }
+
+      - name: Assert onboarding shows a real (non-demo) token
+        run: |
+          html=$(curl -s http://localhost:3000/onboarding)
+          if echo "$html" | grep -q 'ZG-DEMO'; then
+            echo "FAIL: demo placeholder token leaked into onboarding"; exit 1
+          fi
+          echo "$html" | grep -qE 'ZG-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}' \
+            && echo "real token present" \
+            || echo "WARN: no ZG-XXXX token pattern found (may be client-rendered)"
+
+      - name: Assert launchd plists were written with correct labels
+        run: |
+          set -euo pipefail
+          d="$HOME/Library/LaunchAgents/com.zegents.daemon.plist"
+          a="$HOME/Library/LaunchAgents/com.zegents.dashboard.plist"
+          [ -f "$d" ] || { echo "FAIL: daemon plist missing"; exit 1; }
+          [ -f "$a" ] || { echo "FAIL: dashboard plist missing"; exit 1; }
+          grep -q 'com.zegents.daemon'   "$d" || { echo "FAIL: daemon label"; exit 1; }
+          grep -q 'com.zegents.dashboard' "$a" || { echo "FAIL: dashboard label"; exit 1; }
+          echo "both plists present with correct labels"
+
+      - name: Report which serve path was used
+        run: echo "dashboard served via -> ${{ steps.serve.outputs.path }}"
+
+      - name: Dump logs on failure
+        if: failure()
+        run: |
+          echo '--- daemon.log ---';        tail -80 "$HOME/zegents/data/daemon.log"        2>/dev/null || true
+          echo '--- dashboard.log ---';     tail -80 "$HOME/zegents/data/dashboard.log"     2>/dev/null || true
+          echo '--- dashboard.err.log ---'; tail -80 "$HOME/zegents/data/dashboard.err.log" 2>/dev/null || true
+          echo '--- ci-next.log ---';       tail -80 "$HOME/zegents/data/ci-next.log"       2>/dev/null || true
